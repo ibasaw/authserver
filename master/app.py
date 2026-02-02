@@ -3,17 +3,21 @@ from pydantic import BaseModel
 import jwt, time, os
 import docker
 from datetime import datetime
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from models.User import User
 import bcrypt
 import json
 from mongoengine import connect
 from datetime import timezone
 from fastapi.middleware.cors import CORSMiddleware
+from pathlib import Path
+import aiofiles
 
 app = FastAPI()
 MONGO_CONN_STR = os.getenv("MONGO_CONN_STR", "mongodb://localhost:27017/sof2_master")
 SECRET = os.getenv("JWT_SECRET", "SUPER_SECRET_KEY_32BYTES")
+GAME_FILES_DIR = Path(os.getenv("GAME_FILES_DIR", "./game_files"))
+GAME_FILES_DIR.mkdir(exist_ok=True)
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
@@ -256,34 +260,84 @@ class LaunchRequest(BaseModel):
 
 @app.get("/api/game/version")
 def get_game_version() -> JSONResponse:
-    """Returns current game version info"""
+    """Returns current game version info with file details"""
+    version = "1.0.0"
+    game_file = GAME_FILES_DIR / f"RemakeSoF-{version}.zip"
+    
+    file_size = game_file.stat().st_size if game_file.exists() else 0
+    file_exists = game_file.exists()
+    
     return JSONResponse(
         content={
-            "version": "1.0.0",
-            "downloadUrl": "http://localhost:8000/api/game/download",
+            "version": version,
+            "downloadUrl": f"http://localhost:8000/api/game/download/{version}",
+            "fileSize": file_size,
+            "available": file_exists,
             "releaseNotes": "Initial Release - RemakeSoF Game",
         },
         status_code=200,
     )
 
 
-@app.post("/api/game/download")
-def download_game(
-    request: DownloadRequest, user_id: str = Depends(decode_token_get_userid)
+@app.get("/api/game/download/{version}")
+async def download_game(
+    version: str, user_id: str = Depends(decode_token_get_userid)
 ):
     """
-    Initiates game download for authenticated user.
-    In production, this would stream the actual game files.
+    Authenticates user and provides download.
+    
+    - Development: Direct file streaming (limited concurrency)
+    - Production: Uses X-Accel-Redirect for Nginx (unlimited concurrency)
     """
-    # TODO: Implement actual file streaming
-    # For now, just return success
-    return JSONResponse(
-        content={
-            "status": "success",
-            "message": f"Game version {request.version} download initiated",
-            "installPath": request.installPath,
-        },
-        status_code=200,
+    game_file = GAME_FILES_DIR / f"RemakeSoF-{version}.zip"
+    
+    if not game_file.exists():
+        raise HTTPException(
+            status_code=404, 
+            detail=f"Game version {version} not found on server"
+        )
+    
+    # Production: Nginx X-Accel-Redirect (empfohlen!)
+    # Nginx handhabt Download, FastAPI Worker bleibt frei
+    use_nginx = os.getenv("USE_NGINX_ACCEL", "false").lower() == "true"
+    
+    if use_nginx:
+        # Nginx internal redirect - extrem performant!
+        return JSONResponse(
+            content={},
+            headers={
+                "X-Accel-Redirect": f"/internal/game_files/RemakeSoF-{version}.zip",
+                "Content-Type": "application/zip",
+                "Content-Disposition": f"attachment; filename=RemakeSoF-{version}.zip"
+            }
+        )
+    
+    # Development: Direct streaming (begrenzte Kapazität)
+    file_size = game_file.stat().st_size
+    
+    # Für kleine Dateien (<100MB) - direkte FileResponse
+    if file_size < 100 * 1024 * 1024:
+        return FileResponse(
+            path=str(game_file),
+            filename=f"RemakeSoF-{version}.zip",
+            media_type="application/zip"
+        )
+    
+    # Für große Dateien - Streaming mit Range Support
+    async def file_iterator():
+        async with aiofiles.open(game_file, mode="rb") as f:
+            chunk_size = 1024 * 1024  # 1MB chunks
+            while chunk := await f.read(chunk_size):
+                yield chunk
+    
+    return StreamingResponse(
+        file_iterator(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename=RemakeSoF-{version}.zip",
+            "Content-Length": str(file_size),
+            "Accept-Ranges": "bytes"  # Resume-Support
+        }
     )
 
 

@@ -3,3 +3,4 @@ bcrypt
 pyjwt
 docker
 fastapi[standard]
+aiofiles

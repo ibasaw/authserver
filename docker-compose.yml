@@ -1,19 +1,37 @@
 version: "3.8"
 services:
+  # Nginx Reverse Proxy (Production-ready!)
+  nginx:
+    image: nginx:alpine
+    container_name: sof2_nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./game_files:/var/game_files:ro
+    depends_on:
+      - master
+    restart: unless-stopped
+
   master:
     build: ./master
     image: sof2master:latest
     container_name: sof2_master
-    ports:
-      - "8000:8000"
+    # Port nur intern erreichbar (via Nginx)
+    expose:
+      - "8000"
     environment:
       - JWT_SECRET=${JWT_SECRET:-SUPER_SECRET_KEY_32BYTES}
       - MONGO_CONN=${MONGO_CONN:-mongodb://mongo:27017/sof2masterserver}
+      - USE_NGINX_ACCEL=true  # Aktiviert X-Accel-Redirect
     volumes:
       # Erlaubt dem Master, Docker-Container auf dem Host zu erstellen.
       - /var/run/docker.sock:/var/run/docker.sock
+      # Game files für Version-Check
+      - ./game_files:/app/game_files:ro
     depends_on:
       - mongo
+    restart: unless-stopped
   mongo:
     image: mongo:latest
     container_name: sof2_mongo

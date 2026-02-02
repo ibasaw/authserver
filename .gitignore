@@ -2,3 +2,7 @@
 
 __pycache__
 .env
+
+*.zip
+*.tar.gz
+*.egg-info
