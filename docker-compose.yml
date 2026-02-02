@@ -1,0 +1,31 @@
+version: "3.8"
+services:
+  master:
+    build: ./master
+    image: sof2master:latest
+    container_name: sof2_master
+    ports:
+      - "8000:8000"
+    environment:
+      - JWT_SECRET=${JWT_SECRET:-SUPER_SECRET_KEY_32BYTES}
+      - MONGO_CONN=${MONGO_CONN:-mongodb://mongo:27017/sof2masterserver}
+    volumes:
+      # Erlaubt dem Master, Docker-Container auf dem Host zu erstellen.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - mongo
+  mongo:
+    image: mongo:latest
+    container_name: sof2_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./mongo_data:/data/db
+
+  # Build target für das game server image (nicht automatisch gestartet)
+  gameserver-template:
+    build: ./gameserver
+    image: sof2_server:latest
+    container_name: sof2_server_template
+    # nicht starten, nur zum Bauen verfügbar
+    command: [ "sleep", "infinity" ]

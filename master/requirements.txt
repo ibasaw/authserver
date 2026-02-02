@@ -1,0 +1,5 @@
+mongoengine
+bcrypt
+pyjwt
+docker
+fastapi[standard]
