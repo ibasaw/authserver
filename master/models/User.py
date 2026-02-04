@@ -15,7 +15,7 @@ class User(Document):
     email = EmailField(required=True, unique=True)
     """The user's unique email address."""
 
-    selected_skin = StringField(default="mullins_non_combat")
+    selected_skin = StringField(default="men_in_black1")
     """The user's selected skin identifier."""
 
     # Hashed password (e.g., using bcrypt)

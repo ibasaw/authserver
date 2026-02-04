@@ -1,14 +1,14 @@
 from fastapi import FastAPI, HTTPException, Depends, Header
 from pydantic import BaseModel
 import jwt, time, os
-import docker
-from datetime import datetime
+#import docker
+#from datetime import datetime
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from models.User import User
 import bcrypt
 import json
 from mongoengine import connect
-from datetime import timezone
+#from datetime import timezone
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import aiofiles
@@ -42,7 +42,7 @@ connect(host=MONGO_CONN_STR)
 servers = {}
 
 # Docker client (uses /var/run/docker.sock by default)
-docker_client = docker.from_env()
+#docker_client = docker.from_env()
 
 
 # --- DTOs ---
@@ -138,7 +138,6 @@ def register_server(
     """
     Startet einen Docker-Container für den Spielserver (aus Image 'sof2_server:latest')
     und registriert ihn. Returned container-id und bind-port.
-    """
 
     image_name = os.getenv("GAME_SERVER_IMAGE", "sof2_server:latest")
 
@@ -205,10 +204,12 @@ def register_server(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
+    """
+    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
 
 @app.post("/api/stopServer")
 def stop_server(server_id: str, user_id: str = Depends(decode_token_get_userid)):
+    """
     meta = servers.get(server_id)
     if not meta:
         raise HTTPException(status_code=404, detail="Server not registered")
@@ -223,10 +224,13 @@ def stop_server(server_id: str, user_id: str = Depends(decode_token_get_userid))
 
     servers.pop(server_id, None)
     return JSONResponse(content={"result": "stopped"}, status_code=200)
+    """
+    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
 
 
 @app.get("/api/servers")
 def get_servers():
+    """
     # Optionally: refresh status from docker
     for sid, meta in list(servers.items()):
         try:
@@ -235,6 +239,8 @@ def get_servers():
         except docker.errors.NotFound:
             meta["status"] = "not_found"
     return JSONResponse(content={"servers": list(servers.values())}, status_code=200)
+    """
+    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
 
 
 @app.get("/api/users")
