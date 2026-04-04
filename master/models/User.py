@@ -15,7 +15,7 @@ class User(Document):
     email = EmailField(required=True, unique=True)
     """The user's unique email address."""
 
-    selected_skin = StringField(default="men_in_black1")
+    selected_skin = StringField(default="mullins_jungle")
     """The user's selected skin identifier."""
 
     # Hashed password (e.g., using bcrypt)
@@ -29,7 +29,7 @@ class User(Document):
     """Timestamp of when the user was last updated."""
     
     last_login = DateTimeField()
-    """Wann der Benutzer sich zuletzt eingeloggt hat."""
+    """Timestamp of when the user last logged in."""
 
     meta: ClassVar[dict[str, object]] = {
         'collection': 'users',  # Name of the collection in MongoDB

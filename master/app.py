@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException, Depends, Header
+from fastapi import FastAPI, HTTPException, Depends, Header, Request
+import uuid
 from pydantic import BaseModel
 import jwt, time, os
 #import docker
@@ -130,118 +131,141 @@ def decode_token_get_userid(authorization: str = Header(None)):
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid token")
 
+# --- Server Browser DTOs ---
+class RegisterServerRequest(BaseModel):
+    hostname: str
+    ip: str = ""
+    port: int
+    mapName: str = ""
+    gametype: str = ""
+    hasPassword: bool = False
+    currentPlayers: int = 0
+    maxPlayers: int
+    version: str = ""
+
+
+# --- Server Browser Endpoints (kein JWT - Dedicated Server hat keinen Login) ---
 
 @app.post("/api/registerServer")
-def register_server(
-    entry: ServerEntry, user_id: str = Depends(decode_token_get_userid)
-):
-    """
-    Startet einen Docker-Container für den Spielserver (aus Image 'sof2_server:latest')
-    und registriert ihn. Returned container-id und bind-port.
+def register_server(server: RegisterServerRequest, request: Request):
+    server_id = str(uuid.uuid4())
 
-    image_name = os.getenv("GAME_SERVER_IMAGE", "sof2_server:latest")
+    servers[server_id] = {
+        "id": server_id,
+        "hostname": server.hostname,
+        "ip": server.ip or request.client.host, # type: ignore
+        "port": server.port,
+        "mapName": server.mapName,
+        "gametype": server.gametype,
+        "currentPlayers": server.currentPlayers,
+        "maxPlayers": server.maxPlayers,
+        "hasPassword": server.hasPassword,
+        "ping": 0,
+        "version": server.version,
+    }
 
-    # Container name (eindeutig machen)
-    container_name = f"sof2_server_{entry.id}"
+    return JSONResponse(
+        content={"serverId": server_id, "message": "Server registered"},
+        status_code=200,
+    )
 
-    # Wähle Host-Port (hier: nutze entry.port) — du kannst Port-Allocation automatisieren
-    host_port = entry.port
 
-    # setze interne Port, je nachdem, was dein server nutzt (z.B. 7777 UDP)
-    internal_port = 7777
+@app.put("/api/heartbeat/{server_id}")
+def heartbeat(server_id: str, server: RegisterServerRequest):
+    if server_id not in servers:
+        raise HTTPException(status_code=404, detail="Server not found")
 
-    # Ports mapping: Beispiel UDP. docker-py benötigt "ports" im Format {'7777/udp': host_port}
-    ports = {f"{internal_port}/udp": host_port}
+    entry = servers[server_id]
+    entry["currentPlayers"] = server.currentPlayers
+    entry["mapName"] = server.mapName
+    entry["hasPassword"] = server.hasPassword
 
-    # Umgebungsvariablen, Labels, Cmd overrides
-    environment = {"MAP": entry.map, "OWNER": user_id, "SERVER_ID": entry.id}
+    return JSONResponse(
+        content={"message": "Heartbeat received"}, status_code=200
+    )
 
-    labels = {"managed_by": "sof2_master", "owner": user_id, "server_id": entry.id}
 
-    try:
-        # Optional: bestehende Container mit gleichem Namen entfernen
-        try:
-            existing = docker_client.containers.get(container_name)
-            existing.remove(force=True)
-        except docker.errors.NotFound:
-            pass
+@app.delete("/api/removeServer/{server_id}")
+def remove_server(server_id: str):
+    if server_id not in servers:
+        raise HTTPException(status_code=404, detail="Server not found")
 
-        # Starte Container
-        container = docker_client.containers.run(
-            image=image_name,
-            detach=True,
-            name=container_name,
-            ports=ports,
-            environment=environment,
-            labels=labels,
-            # command: optional override, z. B. --map argument
-            # command=["--map", entry.map]
-        )
-
-        # Registriere in-memory
-        servers[entry.id] = {
-            "id": entry.id,
-            "owner": user_id,
-            "container_id": container.id,
-            "container_name": container_name,
-            "host_port": host_port,
-            "map": entry.map,
-            "status": "starting",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-
-        return JSONResponse(
-            content={
-                "result": "ok",
-                "container_id": container.id,
-                "host_port": host_port,
-            },
-            status_code=200,
-        )
-    except docker.errors.ImageNotFound:
-        raise HTTPException(
-            status_code=500, detail=f"Image {image_name} not found on host"
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    """
-    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
-
-@app.post("/api/stopServer")
-def stop_server(server_id: str, user_id: str = Depends(decode_token_get_userid)):
-    """
-    meta = servers.get(server_id)
-    if not meta:
-        raise HTTPException(status_code=404, detail="Server not registered")
-    if meta["owner"] != user_id:
-        raise HTTPException(status_code=403, detail="Not owner")
-
-    try:
-        cont = docker_client.containers.get(meta["container_name"])
-        cont.remove(force=True)
-    except docker.errors.NotFound:
-        pass
-
-    servers.pop(server_id, None)
-    return JSONResponse(content={"result": "stopped"}, status_code=200)
-    """
-    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
-
+    del servers[server_id]
+    return JSONResponse(
+        content={"message": "Server removed"}, status_code=200
+    )
 
 @app.get("/api/servers")
-def get_servers():
-    """
-    # Optionally: refresh status from docker
-    for sid, meta in list(servers.items()):
-        try:
-            cont = docker_client.containers.get(meta["container_name"])
-            meta["status"] = cont.status
-        except docker.errors.NotFound:
-            meta["status"] = "not_found"
-    return JSONResponse(content={"servers": list(servers.values())}, status_code=200)
-    """
-    return JSONResponse(content={"result": "not_implemented"}, status_code=501)
+def get_servers(offset: int = 0, limit: int = 10):
+    pass
 
+    # Echte Server oder Mock-Fallback
+    if servers:
+        all_servers = list(servers.values())
+    else:
+        all_servers = _generate_mock_servers()
+
+    total = len(all_servers)
+    page = all_servers[offset:offset + limit]
+    has_more = (offset + limit) < total
+
+    return JSONResponse(
+        content={
+            "servers": page,
+            "total": total,
+            "offset": offset,
+            "hasMore": has_more
+        },
+        status_code=200
+    )
+
+
+def _generate_mock_servers():
+    import random
+    random.seed(42)
+
+    map_names = ["mp_col1", "mp_frostbite", "mp_compound", "mp_shop", "mp_kam3", "mp_raven", "mp_hk", "mp_pra2", "mp_jor3", "mp_col2"]
+    game_types = ["DM", "TDM", "CTF", "INF", "ELIM", "DEM"]
+    prefixes = ["^1[EU]", "^4[US]", "^1[RU]", "^3[DE]", "^7[UK]", "^4[FR]", "^2[PL]", "^5[CZ]", "^6[NL]", "^2[BR]"]
+    names = ["^3FragFest", "^1Warzone", "^4NightOps", "^6Elite", "^5Tactical", "^1Killbox", "^2Recon", "^3LONG LONG LONG SKFIEWFWO FKOWEKFWEKFOWEF", "^7Bravo", "^3Delta", "\x04^2SoF2Classic", "\x0B^5OldSchool", "^6ProMode", "^7Casual", "\x01^1Ranked", "^3Training"]
+
+    mock_servers = []
+
+    # bigchars-Showcase (16 Zeilen)
+    for row in range(16):
+        chars = "".join(chr(row * 16 + col) for col in range(16) if row * 16 + col != 0)
+        mock_servers.append({
+            "id": f"symbol-{row}",
+            "hostname": f"{chars} ^7 bigchars Row {row} ({row*16}-{row*16+15})",
+            "ip": f"10.0.0.{row + 1}",
+            "port": 7777,
+            "mapName": map_names[row % len(map_names)],
+            "gametype": game_types[row % len(game_types)],
+            "currentPlayers": 0,
+            "maxPlayers": 16,
+            "ping": 1,
+            "hasPassword": False,
+            "version": "1.0.0"
+        })
+
+    # 500 zufällige Mock-Server
+    for i in range(500):
+        max_pl = random.choice([8, 12, 16])
+        mock_servers.append({
+            "id": f"mock-{i}",
+            "hostname": f"{random.choice(prefixes)} {random.choice(names)} ^7#{i+1}",
+            "ip": f"192.168.{random.randint(1,254)}.{random.randint(1,254)}",
+            "port": 7777 + random.randint(0, 99),
+            "mapName": random.choice(map_names),
+            "gametype": random.choice(game_types),
+            "currentPlayers": random.randint(0, max_pl),
+            "maxPlayers": max_pl,
+            "ping": random.randint(5, 499),
+            "hasPassword": random.random() < 0.2,
+            "version": "1.0.0"
+        })
+
+    return mock_servers
 
 @app.get("/api/users")
 def get_users() -> JSONResponse:
