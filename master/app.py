@@ -27,14 +27,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-skin_list = [
-    "mullins_non_combat",
-    "mullins_combat",
-    "desert_soldier",
-    "urban_soldier",
-    "forest_soldier",
-    "camo_soldier",
-]
 
 # Connect to MongoDB
 connect(host=MONGO_CONN_STR)
@@ -141,6 +133,9 @@ class RegisterServerRequest(BaseModel):
     hasPassword: bool = False
     currentPlayers: int = 0
     maxPlayers: int
+    description: str = ""
+    password: str = ""
+    rconPassword: str = ""
     version: str = ""
 
 
@@ -149,26 +144,29 @@ class RegisterServerRequest(BaseModel):
 @app.post("/api/registerServer")
 def register_server(server: RegisterServerRequest, request: Request):
     server_id = str(uuid.uuid4())
+    rcon = server.rconPassword if server.rconPassword else str(uuid.uuid4())
 
     servers[server_id] = {
         "id": server_id,
         "hostname": server.hostname,
-        "ip": server.ip or request.client.host, # type: ignore
+        "description": server.description,
+        "ip": server.ip or request.client.host,  # type: ignore
         "port": server.port,
         "mapName": server.mapName,
         "gametype": server.gametype,
         "currentPlayers": server.currentPlayers,
         "maxPlayers": server.maxPlayers,
         "hasPassword": server.hasPassword,
+        "password": server.password,
+        "rconPassword": rcon,
         "ping": 0,
         "version": server.version,
     }
 
     return JSONResponse(
-        content={"serverId": server_id, "message": "Server registered"},
+        content={"serverId": server_id, "message": "Server registered", "rconPassword": rcon},
         status_code=200,
     )
-
 
 @app.put("/api/heartbeat/{server_id}")
 def heartbeat(server_id: str, server: RegisterServerRequest):
@@ -220,7 +218,7 @@ def get_servers(offset: int = 0, limit: int = 10):
     )
 
 
-def _generate_mock_servers():
+def _generate_mock_servers(): # type: ignore
     import random
     random.seed(42)
 
