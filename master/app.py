@@ -1,5 +1,13 @@
-from fastapi import FastAPI, HTTPException, Depends, Header, Request
+from __future__ import annotations
+
+from typing import Any
+from fastapi import FastAPI, HTTPException, Depends, Header, Request, Query
 import uuid
+import hashlib
+import shutil
+import tarfile
+import io
+import logging
 from pydantic import BaseModel
 import jwt, time, os
 #import docker
@@ -14,11 +22,41 @@ from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import aiofiles
 
+try:
+    import zstandard as zstd  # type: ignore[import-unresolved]
+except ImportError:
+    zstd = None
+
+logger = logging.getLogger("uvicorn.error")
+
 app = FastAPI()
 MONGO_CONN_STR = os.getenv("MONGO_CONN_STR", "mongodb://localhost:27017/sof2_master")
 SECRET = os.getenv("JWT_SECRET", "SUPER_SECRET_KEY_32BYTES")
 GAME_FILES_DIR = Path(os.getenv("GAME_FILES_DIR", "./game_files"))
 GAME_FILES_DIR.mkdir(exist_ok=True)
+UPLOAD_TEMP = Path(os.getenv("UPLOAD_TEMP_DIR", "./upload_temp"))
+UPLOAD_TEMP.mkdir(exist_ok=True)
+
+
+def _extract_archive(archive_path: Path, dest_dir: Path) -> None:
+    """Entpackt ein Archiv (.tar.zst oder .zip) in dest_dir fuer Patch-Downloads."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = archive_path.name
+
+    if name.endswith(".tar.zst"):
+        if zstd is None:
+            raise RuntimeError("zstandard nicht installiert — pip install zstandard")
+        dctx = zstd.ZstdDecompressor()
+        with open(archive_path, "rb") as fh:
+            with dctx.stream_reader(fh) as reader:
+                with tarfile.open(fileobj=reader, mode="r|") as tar:
+                    tar.extractall(path=dest_dir, filter="data")
+    elif name.endswith(".zip"):
+        import zipfile
+        with zipfile.ZipFile(archive_path) as zf:
+            zf.extractall(dest_dir)
+    else:
+        raise ValueError(f"Unbekanntes Archivformat: {name}")
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
@@ -273,118 +311,412 @@ def get_users() -> JSONResponse:
 
 # --- Game Launcher Routes ---
 
-class GameVersion(BaseModel):
-    version: str
-    downloadUrl: str
-    releaseNotes: str
+# Erlaubte Build-Typen fuer Download-Endpoints
+ALLOWED_BUILD_TYPES = {"client", "assets", "server"}
 
-class DownloadRequest(BaseModel):
-    version: str
-    installPath: str
 
-class LaunchRequest(BaseModel):
-    installPath: str
+def _get_latest_version(build_type: str) -> str | None:
+    """Findet die neueste Version fuer einen Build-Typ (lexikografisch)."""
+    type_dir = GAME_FILES_DIR / build_type
+    if not type_dir.is_dir():
+        return None
+    versions = sorted(
+        (d.name for d in type_dir.iterdir() if d.is_dir()),
+        reverse=True,
+    )
+    return versions[0] if versions else None
+
+
+def _get_package_info(build_type: str, version: str) -> dict[str, Any] | None:
+    """Gibt Paket-Infos zurueck (Archiv-Datei, Groesse, Manifest)."""
+    version_dir = GAME_FILES_DIR / build_type / version
+    if not version_dir.is_dir():
+        return None
+
+    # Archiv finden (tar.zst bevorzugt, dann zip)
+    archive_file = None
+    for pattern in ("*.tar.zst", "*.zip"):
+        candidates = list(version_dir.glob(pattern))
+        if candidates:
+            archive_file = candidates[0]
+            break
+
+    # Manifest finden
+    manifest_file = None
+    for candidate in version_dir.glob("manifest-*.json"):
+        manifest_file = candidate
+        break
+
+    if archive_file is None:
+        return None
+
+    return {
+        "build_type": build_type,
+        "version": version,
+        "filename": archive_file.name,
+        "size": archive_file.stat().st_size,
+        "has_manifest": manifest_file is not None,
+        "archive_path": archive_file,
+        "manifest_path": manifest_file,
+    }
 
 
 @app.get("/api/game/version")
-def get_game_version() -> JSONResponse:
-    """Returns current game version info with file details"""
-    version = "1.0.0"
-    game_file = GAME_FILES_DIR / f"RemakeSoF-{version}.zip"
-    
-    file_size = game_file.stat().st_size if game_file.exists() else 0
-    file_exists = game_file.exists()
-    
+def get_game_version(target: str = Query(default="client")) -> JSONResponse:
+    """Gibt die aktuelle Version und verfuegbare Pakete zurueck.
+
+    target=client -> client + assets
+    target=server -> server
+    target=all -> client + assets und server separat
+    """
+    target = target.lower().strip()
+    if target not in {"client", "server", "all"}:
+        raise HTTPException(status_code=400, detail=f"Invalid target: {target}")
+
+    def _build_payload(target_build_types: tuple[str, ...]) -> dict[str, Any]:
+        latest_versions = [
+            _get_latest_version(build_type)
+            for build_type in target_build_types
+        ]
+        version = next((v for v in latest_versions if v is not None), None) or "0.0.0"
+
+        packages: list[dict[str, Any]] = []
+        for build_type in target_build_types:
+            info = _get_package_info(build_type, version)
+            if info is not None:
+                packages.append({
+                    "build_type": info["build_type"],
+                    "version": info["version"],
+                    "filename": info["filename"],
+                    "size": info["size"],
+                    "downloadUrl": f"/api/game/download/{info['build_type']}/{info['version']}",
+                    "manifestUrl": f"/api/game/manifest/{info['build_type']}/{info['version']}",
+                })
+
+        return {
+            "version": version,
+            "available": len(packages) > 0,
+            "packages": packages,
+        }
+
+    if target == "client":
+        return JSONResponse(content=_build_payload(("client", "assets")), status_code=200)
+
+    if target == "server":
+        return JSONResponse(content=_build_payload(("server",)), status_code=200)
+
+    client_payload = _build_payload(("client", "assets"))
+    server_payload = _build_payload(("server",))
     return JSONResponse(
         content={
-            "version": version,
-            "downloadUrl": f"http://localhost:8000/api/game/download/{version}",
-            "fileSize": file_size,
-            "available": file_exists,
-            "releaseNotes": "Initial Release - RemakeSoF Game",
+            "client": client_payload,
+            "server": server_payload,
         },
         status_code=200,
     )
 
 
-@app.get("/api/game/download/{version}")
+@app.get("/api/game/manifest/{build_type}/{version}")
+def get_game_manifest(build_type: str, version: str) -> JSONResponse:
+    """Gibt das Manifest (SHA256-Hashes aller Dateien) zurueck.
+
+    Der Launcher kann damit pruefen welche Dateien sich geaendert haben
+    und nur geaenderte Dateien neu herunterladen.
+    """
+    if build_type not in ALLOWED_BUILD_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid build_type: {build_type}")
+
+    info = _get_package_info(build_type, version)
+    if info is None or info["manifest_path"] is None:
+        raise HTTPException(status_code=404, detail="Manifest not found")
+
+    manifest = json.loads(info["manifest_path"].read_text(encoding="utf-8"))
+    return JSONResponse(content=manifest)
+
+
+@app.get("/api/game/download/{build_type}/{version}")
 async def download_game(
-    version: str, user_id: str = Depends(decode_token_get_userid)
+    build_type: str,
+    version: str,
+    user_id: str = Depends(decode_token_get_userid),
 ):
+    """Streamt ein Archiv an den authentifizierten User.
+
+    - Development: Direct file streaming
+    - Production: Nginx X-Accel-Redirect
     """
-    Authenticates user and provides download.
-    
-    - Development: Direct file streaming (limited concurrency)
-    - Production: Uses X-Accel-Redirect for Nginx (unlimited concurrency)
-    """
-    game_file = GAME_FILES_DIR / f"RemakeSoF-{version}.zip"
-    
-    if not game_file.exists():
+    if build_type not in ALLOWED_BUILD_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid build_type: {build_type}")
+
+    info = _get_package_info(build_type, version)
+    if info is None:
         raise HTTPException(
-            status_code=404, 
-            detail=f"Game version {version} not found on server"
+            status_code=404,
+            detail=f"{build_type} {version} not found",
         )
-    
-    # Production: Nginx X-Accel-Redirect (empfohlen!)
-    # Nginx handhabt Download, FastAPI Worker bleibt frei
+
+    archive_path: Path = info["archive_path"]
+    filename: str = info["filename"]
+    file_size: int = info["size"]
+
+    # Content-Type nach Dateiendung
+    if filename.endswith(".tar.zst"):
+        media_type = "application/zstd"
+    else:
+        media_type = "application/zip"
+
+    # Production: Nginx X-Accel-Redirect
     use_nginx = os.getenv("USE_NGINX_ACCEL", "false").lower() == "true"
-    
     if use_nginx:
-        # Nginx internal redirect - extrem performant!
         return JSONResponse(
             content={},
             headers={
-                "X-Accel-Redirect": f"/internal/game_files/RemakeSoF-{version}.zip",
-                "Content-Type": "application/zip",
-                "Content-Disposition": f"attachment; filename=RemakeSoF-{version}.zip"
-            }
+                "X-Accel-Redirect": f"/internal/game_files/{build_type}/{version}/{filename}",
+                "Content-Type": media_type,
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
         )
-    
-    # Development: Direct streaming (begrenzte Kapazität)
-    file_size = game_file.stat().st_size
-    
-    # Für kleine Dateien (<100MB) - direkte FileResponse
+
+    # Development: Direct streaming
     if file_size < 100 * 1024 * 1024:
         return FileResponse(
-            path=str(game_file),
-            filename=f"RemakeSoF-{version}.zip",
-            media_type="application/zip"
+            path=str(archive_path),
+            filename=filename,
+            media_type=media_type,
         )
-    
-    # Für große Dateien - Streaming mit Range Support
+
     async def file_iterator():
-        async with aiofiles.open(game_file, mode="rb") as f:
-            chunk_size = 1024 * 1024  # 1MB chunks
+        async with aiofiles.open(archive_path, mode="rb") as f:
+            chunk_size = 1024 * 1024  # 1 MB
             while chunk := await f.read(chunk_size):
                 yield chunk
-    
+
     return StreamingResponse(
         file_iterator(),
-        media_type="application/zip",
+        media_type=media_type,
         headers={
-            "Content-Disposition": f"attachment; filename=RemakeSoF-{version}.zip",
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "Content-Length": str(file_size),
-            "Accept-Ranges": "bytes"  # Resume-Support
-        }
-    )
-
-
-@app.post("/api/game/launch")
-def launch_game(
-    request: LaunchRequest, user_id: str = Depends(decode_token_get_userid)
-):
-    """
-    Handles game launch request.
-    The launcher will start the game executable with the auth token.
-    """
-    return JSONResponse(
-        content={
-            "status": "success",
-            "message": "Game launch authorized",
-            "gameExecutable": "RemakeSoF.exe",
         },
-        status_code=200,
     )
+
+
+class PatchRequest(BaseModel):
+    files: list[str]
+
+
+@app.post("/api/game/patch/{build_type}/{version}")
+async def create_patch(
+    build_type: str,
+    version: str,
+    body: PatchRequest,
+    user_id: str = Depends(decode_token_get_userid),
+):
+    """Erstellt ein Tar-Archiv mit nur den angeforderten Dateien (Diff-Download).
+
+    Der Launcher schickt eine Liste von Dateipfaden die sich geaendert haben.
+    Der Server liefert ein tar-Archiv mit genau diesen Dateien zurueck.
+    """
+    if build_type not in ALLOWED_BUILD_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid build_type: {build_type}")
+
+    files_dir = GAME_FILES_DIR / build_type / version / "files"
+    if not files_dir.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Extracted files not available for {build_type}/{version}",
+        )
+
+    # Pfade validieren (Path-Traversal verhindern)
+    resolved_base = files_dir.resolve()
+    valid_paths: list[tuple[str, Path]] = []
+    for rel_path in body.files:
+        if ".." in rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
+            continue
+        full_path = (files_dir / rel_path).resolve()
+        if not str(full_path).startswith(str(resolved_base)):
+            continue
+        if full_path.is_file():
+            valid_paths.append((rel_path, full_path))
+
+    if not valid_paths:
+        raise HTTPException(status_code=404, detail="No valid files found")
+
+    # Tar-Archiv im Speicher erstellen
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for rel_path, full_path in valid_paths:
+            tar.add(str(full_path), arcname=rel_path)
+    patch_bytes = buffer.getvalue()
+
+    return StreamingResponse(
+        io.BytesIO(patch_bytes),
+        media_type="application/x-tar",
+        headers={
+            "Content-Length": str(len(patch_bytes)),
+            "Content-Disposition": f'attachment; filename="patch-{build_type}-{version}.tar"',
+            "X-Patch-File-Count": str(len(valid_paths)),
+        },
+    )
+
+
+# --- Chunked Upload (distribute.py → AuthServer) ---
+
+class InitUploadRequest(BaseModel):
+    version: str
+    build_type: str
+    filename: str
+    total_size: int
+    sha256: str
+
+
+@app.post("/api/game/upload/init")
+async def init_upload(
+    body: InitUploadRequest,
+    user_id: str = Depends(decode_token_get_userid),
+):
+    """Initialisiert einen Chunked Upload. Gibt upload_id und chunk_size zurueck."""
+    upload_id = str(uuid.uuid4())
+    upload_dir = UPLOAD_TEMP / upload_id
+    upload_dir.mkdir(parents=True)
+
+    meta = {
+        "version": body.version,
+        "build_type": body.build_type,
+        "filename": body.filename,
+        "total_size": body.total_size,
+        "sha256": body.sha256,
+        "user_id": user_id,
+        "received": 0,
+        "chunks": 0,
+    }
+    (upload_dir / "meta.json").write_text(json.dumps(meta))
+
+    return JSONResponse(content={
+        "upload_id": upload_id,
+        "chunk_size": 5 * 1024 * 1024,  # 5 MB
+    })
+
+
+@app.put("/api/game/upload/{upload_id}/chunk/{chunk_index}")
+async def upload_chunk(
+    upload_id: str,
+    chunk_index: int,
+    request: Request,
+    user_id: str = Depends(decode_token_get_userid),
+):
+    """Empfaengt einen einzelnen Chunk per Raw-Body-Streaming."""
+    upload_dir = UPLOAD_TEMP / upload_id
+    if not upload_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+    # Chunk streamen
+    chunk_path = upload_dir / f"chunk_{chunk_index:06d}"
+    size = 0
+    async with aiofiles.open(chunk_path, "wb") as f:
+        async for data in request.stream():
+            await f.write(data)
+            size += len(data)
+
+    # Meta updaten
+    meta_path = upload_dir / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["received"] += size
+    meta["chunks"] = max(meta["chunks"], chunk_index + 1)
+    meta_path.write_text(json.dumps(meta))
+
+    return JSONResponse(content={
+        "chunk_index": chunk_index,
+        "size": size,
+        "progress": meta["received"] / meta["total_size"],
+    })
+
+
+@app.post("/api/game/upload/{upload_id}/finalize")
+async def finalize_upload(
+    upload_id: str,
+    request: Request,
+    user_id: str = Depends(decode_token_get_userid),
+):
+    """Fuegt Chunks zusammen, verifiziert SHA256, speichert Archiv + Manifest."""
+    upload_dir = UPLOAD_TEMP / upload_id
+    if not upload_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+    meta = json.loads((upload_dir / "meta.json").read_text())
+
+    # Manifest aus Request-Body lesen
+    body = await request.json()
+    manifest = body.get("manifest", {})
+
+    # Zielordner: game_files/{build_type}/{version}/
+    dest_dir = GAME_FILES_DIR / meta["build_type"] / meta["version"]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / meta["filename"]
+
+    # Chunks zusammenfuehren + SHA256 berechnen
+    h = hashlib.sha256()
+    chunk_files = sorted(upload_dir.glob("chunk_*"))
+    async with aiofiles.open(dest_path, "wb") as out:
+        for chunk_path in chunk_files:
+            data = chunk_path.read_bytes()
+            h.update(data)
+            await out.write(data)
+
+    # SHA256 verifizieren
+    computed_hash = h.hexdigest()
+    if computed_hash != meta["sha256"]:
+        dest_path.unlink(missing_ok=True)
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=400,
+            detail=f"SHA256 mismatch: expected {meta['sha256'][:16]}..., got {computed_hash[:16]}..."
+        )
+
+    # Manifest speichern
+    manifest_path = dest_dir / f"manifest-{meta['build_type']}-{meta['version']}.json"
+    async with aiofiles.open(manifest_path, "w") as f:
+        await f.write(json.dumps(manifest, indent=2))
+
+    # Archiv entpacken fuer Patch-Downloads (best-effort)
+    files_dir = dest_dir / "files"
+    try:
+        _extract_archive(dest_path, files_dir)
+        logger.info(f"Archiv entpackt nach {files_dir} ({meta['build_type']}/{meta['version']})")
+    except Exception as exc:
+        logger.warning(f"Archiv-Extraktion fehlgeschlagen (Patch-Downloads nicht verfuegbar): {exc}")
+
+    # Temp aufraeumen
+    shutil.rmtree(upload_dir, ignore_errors=True)
+
+    return JSONResponse(content={
+        "status": "ok",
+        "filename": meta["filename"],
+        "build_type": meta["build_type"],
+        "version": meta["version"],
+        "size": dest_path.stat().st_size,
+        "sha256": computed_hash,
+    })
+
+
+@app.get("/api/game/upload/{upload_id}/status")
+async def upload_status(
+    upload_id: str,
+    user_id: str = Depends(decode_token_get_userid),
+):
+    """Gibt den aktuellen Upload-Fortschritt zurueck (fuer Resume)."""
+    upload_dir = UPLOAD_TEMP / upload_id
+    if not upload_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+    meta = json.loads((upload_dir / "meta.json").read_text())
+    return JSONResponse(content={
+        "upload_id": upload_id,
+        "received": meta["received"],
+        "total_size": meta["total_size"],
+        "progress": meta["received"] / meta["total_size"],
+        "chunks": meta["chunks"],
+    })
 
 
 @app.post("/api/logoutUser")

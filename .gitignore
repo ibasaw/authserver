@@ -6,3 +6,5 @@ __pycache__
 *.zip
 *.tar.gz
 *.egg-info
+
+game_files
