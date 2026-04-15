@@ -315,13 +315,22 @@ def get_users() -> JSONResponse:
 ALLOWED_BUILD_TYPES = {"client", "assets", "server"}
 
 
+def _parse_semver(v: str) -> tuple[int, ...]:
+    """Parst '1.0.10' -> (1, 0, 10) fuer korrekte numerische Sortierung."""
+    try:
+        return tuple(int(x) for x in v.split("."))
+    except ValueError:
+        return (0,)
+
+
 def _get_latest_version(build_type: str) -> str | None:
-    """Findet die neueste Version fuer einen Build-Typ (lexikografisch)."""
+    """Findet die neueste Version fuer einen Build-Typ (semantisch)."""
     type_dir = GAME_FILES_DIR / build_type
     if not type_dir.is_dir():
         return None
     versions = sorted(
         (d.name for d in type_dir.iterdir() if d.is_dir()),
+        key=_parse_semver,
         reverse=True,
     )
     return versions[0] if versions else None
@@ -512,41 +521,74 @@ async def create_patch(
     body: PatchRequest,
     user_id: str = Depends(decode_token_get_userid),
 ):
-    """Erstellt ein Tar-Archiv mit nur den angeforderten Dateien (Diff-Download).
+    """Erstellt ein Tar-Archiv mit nur den angeforderten Dateien.
 
-    Der Launcher schickt eine Liste von Dateipfaden die sich geaendert haben.
+    Liest direkt aus dem .tar.zst Vollarchiv — kein Entpacken auf Disk noetig.
+    Der Launcher schickt eine Liste von Dateipfaden die fehlen oder korrupt sind.
     Der Server liefert ein tar-Archiv mit genau diesen Dateien zurueck.
     """
     if build_type not in ALLOWED_BUILD_TYPES:
         raise HTTPException(status_code=400, detail=f"Invalid build_type: {build_type}")
 
-    files_dir = GAME_FILES_DIR / build_type / version / "files"
-    if not files_dir.is_dir():
+    info = _get_package_info(build_type, version)
+    if info is None:
         raise HTTPException(
             status_code=404,
-            detail=f"Extracted files not available for {build_type}/{version}",
+            detail=f"No archive found for {build_type}/{version}",
         )
 
-    # Pfade validieren (Path-Traversal verhindern)
-    resolved_base = files_dir.resolve()
-    valid_paths: list[tuple[str, Path]] = []
+    archive_path: Path = info["archive_path"]
+
+    # Gewuenschte Pfade normalisieren und validieren
+    requested: set[str] = set()
     for rel_path in body.files:
-        if ".." in rel_path or rel_path.startswith("/") or rel_path.startswith("\\"):
+        normalized = rel_path.replace("\\", "/")
+        if ".." in normalized or normalized.startswith("/"):
             continue
-        full_path = (files_dir / rel_path).resolve()
-        if not str(full_path).startswith(str(resolved_base)):
-            continue
-        if full_path.is_file():
-            valid_paths.append((rel_path, full_path))
+        requested.add(normalized)
 
-    if not valid_paths:
-        raise HTTPException(status_code=404, detail="No valid files found")
+    if not requested:
+        raise HTTPException(status_code=400, detail="No valid file paths provided")
 
-    # Tar-Archiv im Speicher erstellen
+    # Archiv oeffnen und gewuenschte Dateien in ein neues tar packen
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as tar:
-        for rel_path, full_path in valid_paths:
-            tar.add(str(full_path), arcname=rel_path)
+    found_count = 0
+
+    if str(archive_path).endswith(".tar.zst"):
+        if zstd is None:
+            raise HTTPException(status_code=500, detail="zstandard not installed on server")
+        dctx = zstd.ZstdDecompressor()
+        with open(archive_path, "rb") as fh:
+            with dctx.stream_reader(fh) as reader:
+                with tarfile.open(fileobj=reader, mode="r|") as src_tar:
+                    with tarfile.open(fileobj=buffer, mode="w") as dst_tar:
+                        for member in src_tar:
+                            name = member.name.replace("\\", "/")
+                            if name in requested:
+                                fileobj = src_tar.extractfile(member)
+                                if fileobj is not None:
+                                    dst_tar.addfile(member, fileobj)
+                                    found_count += 1
+                                    if found_count >= len(requested):
+                                        break
+    elif str(archive_path).endswith(".zip"):
+        import zipfile
+        with zipfile.ZipFile(archive_path) as zf:
+            with tarfile.open(fileobj=buffer, mode="w") as dst_tar:
+                for zip_info in zf.infolist():
+                    name = zip_info.filename.replace("\\", "/")
+                    if name in requested:
+                        data = zf.read(zip_info.filename)
+                        ti = tarfile.TarInfo(name=name)
+                        ti.size = len(data)
+                        dst_tar.addfile(ti, io.BytesIO(data))
+                        found_count += 1
+    else:
+        raise HTTPException(status_code=500, detail=f"Unsupported archive format: {archive_path.name}")
+
+    if found_count == 0:
+        raise HTTPException(status_code=404, detail="None of the requested files found in archive")
+
     patch_bytes = buffer.getvalue()
 
     return StreamingResponse(
@@ -555,7 +597,8 @@ async def create_patch(
         headers={
             "Content-Length": str(len(patch_bytes)),
             "Content-Disposition": f'attachment; filename="patch-{build_type}-{version}.tar"',
-            "X-Patch-File-Count": str(len(valid_paths)),
+            "X-Patch-File-Count": str(found_count),
+            "X-Patch-Requested-Count": str(len(requested)),
         },
     )
 
@@ -678,13 +721,8 @@ async def finalize_upload(
     async with aiofiles.open(manifest_path, "w") as f:
         await f.write(json.dumps(manifest, indent=2))
 
-    # Archiv entpacken fuer Patch-Downloads (best-effort)
-    files_dir = dest_dir / "files"
-    try:
-        _extract_archive(dest_path, files_dir)
-        logger.info(f"Archiv entpackt nach {files_dir} ({meta['build_type']}/{meta['version']})")
-    except Exception as exc:
-        logger.warning(f"Archiv-Extraktion fehlgeschlagen (Patch-Downloads nicht verfuegbar): {exc}")
+    # Hinweis: Patch-Downloads lesen direkt aus dem Archiv,
+    # kein Entpacken auf Disk noetig.
 
     # Temp aufraeumen
     shutil.rmtree(upload_dir, ignore_errors=True)
