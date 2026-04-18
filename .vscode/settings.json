@@ -11,6 +11,7 @@
         "reportUnknownMemberType": "none",
         "reportAttributeAccessIssue": "none",
         "reportUnknownVariableType": "none",
-        "reportUnusedVariable": "none"
+        "reportUnusedVariable": "none",
+        "reportUnusedFunction": "none"
     },
 }
