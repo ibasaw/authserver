@@ -14,7 +14,7 @@
                 "--port",
                 "8000"
             ],
-            "cwd": "${workspaceFolder}/master",
+            "cwd": "${workspaceFolder}",
             "jinja": true
         }
     ]
