@@ -1,6 +1,7 @@
-mongoengine
-bcrypt
 pyjwt
-docker
 fastapi[standard]
 aiofiles
+sqlalchemy>=2.0
+psycopg[binary]>=3.2
+alembic>=1.13
+passlib[argon2]>=1.7

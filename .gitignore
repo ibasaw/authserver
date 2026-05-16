@@ -8,3 +8,17 @@ __pycache__
 *.egg-info
 
 game_files
+upload_temp
+
+# Runtime logs
+Logs/
+
+# Serena MCP indexer cache (local tooling)
+.serena/
+
+# JetBrains IDEs (local tooling)
+.idea/
+.vscode/
+
+# Claude Code project memory (local tooling)
+CLAUDE.md

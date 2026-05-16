@@ -2,22 +2,23 @@ from __future__ import annotations
 
 from typing import Any
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, Query
+from fastapi.exceptions import RequestValidationError
 import uuid
 import hashlib
 import shutil
 import tarfile
 import io
 import logging
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr, Field
 import jwt, time, os
-#import docker
-#from datetime import datetime
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from models.User import User
-import bcrypt
 import json
-from mongoengine import connect
-#from datetime import timezone
+from uuid import UUID
+
+from authsvc.dependencies import get_user_repo
+from authsvc.repositories.protocols import UserRepository
+from authsvc.repositories.postgres.user_repository import DuplicateUserError
+from authsvc.security import dummy_verify, hash_password, needs_rehash, verify_password
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 import aiofiles
@@ -30,7 +31,6 @@ except ImportError:
 logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI()
-MONGO_CONN_STR = os.getenv("MONGO_CONN_STR", "mongodb://localhost:27017/sof2_master")
 SECRET = os.getenv("JWT_SECRET", "SUPER_SECRET_KEY_32BYTES")
 GAME_FILES_DIR = Path(os.getenv("GAME_FILES_DIR", "./game_files"))
 GAME_FILES_DIR.mkdir(exist_ok=True)
@@ -57,6 +57,35 @@ def _extract_archive(archive_path: Path, dest_dir: Path) -> None:
             zf.extractall(dest_dir)
     else:
         raise ValueError(f"Unbekanntes Archivformat: {name}")
+@app.exception_handler(RequestValidationError)
+async def _flatten_validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Turn FastAPI's nested 422 body into a single human-readable string.
+
+    Default body: {"detail": [{"loc": [...], "msg": "...", "type": "..."}, ...]}
+    Flat body:    {"detail": "Password: String should have at least 8 characters"}
+
+    The game client only surfaces the status line + a single message, so the
+    default shape is invisible to the player. We keep the first error (most
+    forms only have one field wrong at a time) and prefix it with the field
+    name so the player knows what to fix.
+    """
+    errors = exc.errors()
+    if not errors:
+        return JSONResponse(status_code=422, content={"detail": "Invalid request"})
+    first = errors[0]
+    # loc looks like ("body", "password") or ("body", "user", "email") — pick
+    # the last non-"body" segment as the field name.
+    loc = [str(p) for p in first.get("loc", ()) if p != "body"]
+    field = loc[-1] if loc else "request"
+    msg = first.get("msg", "invalid value")
+    return JSONResponse(
+        status_code=422,
+        content={"detail": f"{field.capitalize()}: {msg}"},
+    )
+
+
 # CORS Configuration
 app.add_middleware(
     CORSMiddleware,
@@ -66,21 +95,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Connect to MongoDB
-connect(host=MONGO_CONN_STR)
-
 # in-memory registry (id -> metadata)
 servers = {}
 
-# Docker client (uses /var/run/docker.sock by default)
-#docker_client = docker.from_env()
+
+# --- Auth policy (single source of truth) ---
+# These constants drive both Pydantic validation on the register DTO AND the
+# /api/auth/policy endpoint the Unity client fetches to render its UI hints.
+# Bump these in one place and both server enforcement and client hint stay
+# in sync — no drift between "what the form says" and "what the server allows".
+USERNAME_MIN: int = 3
+USERNAME_MAX: int = 50
+PASSWORD_MIN: int = 8
+PASSWORD_MAX: int = 1024
 
 
 # --- DTOs ---
+class RegisterUserRequest(BaseModel):
+    username: str = Field(min_length=USERNAME_MIN, max_length=USERNAME_MAX)
+    email: EmailStr
+    password: str = Field(min_length=PASSWORD_MIN, max_length=PASSWORD_MAX)
+
+
 class LoginUserRequest(BaseModel):
-    username: str
-    email: str
-    password: str
+    # No length constraints on login: the password is verified against an
+    # existing hash; rejecting "too short" passwords here would just leak
+    # which accounts predate a policy change and produce a 422 where the
+    # natural answer is 401.
+    #
+    # Email is intentionally not required (and unused). The lookup is by
+    # username; making email mandatory just forces the client's login form
+    # to ask for a value it cannot meaningfully validate against the row.
+    # Accepted-but-ignored if the client happens to send it.
+    username: str = Field(min_length=1, max_length=50)
+    password: str = Field(min_length=1, max_length=1024)
+    email: EmailStr | None = None
+
 
 class LoginUserResponse(BaseModel):
     playerId: str
@@ -98,44 +148,72 @@ class ServerEntry(BaseModel):
 
 
 # --- Endpoints ---
+@app.get("/api/auth/policy")
+def get_auth_policy() -> JSONResponse:
+    """Public account-creation policy for clients to render UI hints.
+
+    The Unity register form fetches this once and shows the rules under each
+    input ("at least 8 characters", etc.). Keeps the form's hint text and the
+    server's enforcement in lockstep — bump a constant in app.py and both
+    move together. No auth required; this exposes nothing sensitive.
+    """
+    return JSONResponse(
+        content={
+            "username": {"min_length": USERNAME_MIN, "max_length": USERNAME_MAX},
+            "password": {"min_length": PASSWORD_MIN, "max_length": PASSWORD_MAX},
+            "email": {"format": "rfc-5322"},
+        },
+        status_code=200,
+    )
+
+
 @app.post("/api/registerUser")
-def register_user(user: LoginUserRequest) -> JSONResponse:
-    # Check existing by email or username
+def register_user(
+    user: RegisterUserRequest,
+    repo: UserRepository = Depends(get_user_repo),
+) -> JSONResponse:
+    if repo.get_by_email(user.email) is not None:
+        raise HTTPException(status_code=409, detail="Email exists")
+    if repo.get_by_username(user.username) is not None:
+        raise HTTPException(status_code=409, detail="Username exists")
+
     try:
-        existing_email = User.objects(email=user.email).first()
-        if existing_email is not None:
-            raise HTTPException(status_code=409, detail="Email exists")
-        existing_username = User.objects(username=user.username).first()
-        if existing_username is not None:
-            raise HTTPException(status_code=409, detail="Username exists")
-
-        password_hash = bcrypt.hashpw(
-            user.password.encode("utf-8"), bcrypt.gensalt(rounds=12)
-        ).decode("utf-8")
-
-        new_user = User(
-            username=user.username, email=user.email, password_hash=password_hash
+        created = repo.create(
+            username=user.username,
+            email=user.email,
+            password_hash=hash_password(user.password),
         )
-        new_user.save()
-
-        return JSONResponse(
-            content={"result": "ok", "userId": str(new_user.id)}, status_code=200
-        )
-    except Exception as e:
-        print(e)
-        raise HTTPException(status_code=500, detail=str(e))
+    except DuplicateUserError:
+        # Lost the race against a concurrent registration with the same
+        # username/email — the pre-checks above missed it.
+        raise HTTPException(status_code=409, detail="Username or email exists")
+    return JSONResponse(
+        content={"result": "ok", "userId": str(created.id)}, status_code=200
+    )
 
 
 @app.post("/api/loginUser")
-def login_user(user: LoginUserRequest) -> JSONResponse:
-    db_user = User.objects(username=user.username).first()
+def login_user(
+    user: LoginUserRequest,
+    repo: UserRepository = Depends(get_user_repo),
+) -> JSONResponse:
+    db_user = repo.get_by_username(user.username)
     if db_user is None:
+        # Spend argon2 CPU anyway so unknown-username and wrong-password
+        # responses take the same time. Closes a username-enumeration
+        # timing side-channel.
+        dummy_verify()
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    if not verify_password(user.password, db_user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    if not bcrypt.checkpw(
-        user.password.encode("utf-8"), db_user.password_hash.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+    # Transparent rehash: if the stored hash uses older argon2 parameters
+    # than the current CryptContext, re-hash the plaintext we already have
+    # in memory and persist before touching last_login. Player sees nothing.
+    if needs_rehash(db_user.password_hash):
+        repo.update_password_hash(db_user.id, hash_password(user.password))
+
+    repo.touch_last_login(db_user.id)
 
     token: str = jwt.encode(
         {"sub": str(db_user.id), "exp": time.time() + 900}, SECRET, algorithm="HS256"
@@ -304,9 +382,15 @@ def _generate_mock_servers(): # type: ignore
     return mock_servers
 
 @app.get("/api/users")
-def get_users() -> JSONResponse:
-    all_users = User.objects().to_json()
-    return JSONResponse(content={"users": json.loads(all_users)}, status_code=200)
+def get_users(
+    offset: int = 0,
+    limit: int = 50,
+    repo: UserRepository = Depends(get_user_repo),
+) -> JSONResponse:
+    rows = repo.list_all(offset=offset, limit=limit)
+    return JSONResponse(
+        content={"users": [r.model_dump(mode="json") for r in rows]}, status_code=200
+    )
 
 
 # --- Game Launcher Routes ---
@@ -767,17 +851,24 @@ def logout_user(user_id: str = Depends(decode_token_get_userid)):
 
 
 @app.post("/api/refreshUser")
-def refresh_user_token(user_id: str = Depends(decode_token_get_userid)):
+def refresh_user_token(
+    user_id: str = Depends(decode_token_get_userid),
+    repo: UserRepository = Depends(get_user_repo),
+):
     """Refresh JWT token"""
-    user = User.objects(id=user_id).first()
-    if not user:
+    try:
+        user_uuid = UUID(user_id)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid token subject")
+
+    user = repo.get_by_id(user_uuid)
+    if user is None:
         raise HTTPException(status_code=404, detail="User not found")
-    
-    # Generate new token
+
     token = jwt.encode(
         {"sub": str(user.id), "exp": time.time() + 900}, SECRET, algorithm="HS256"
     )
-    
+
     return JSONResponse(
         content={
             "playerId": str(user.id),

@@ -7,7 +7,7 @@ This service provides user authentication, master-server style server registrati
 ## What It Does
 
 - Registers and authenticates users with JWT
-- Stores user data in MongoDB via MongoEngine
+- Stores user data in PostgreSQL via SQLAlchemy 2.0, with Alembic-managed schema
 - Accepts dedicated server registration and heartbeat updates
 - Exposes server browser endpoints for the game client
 - Serves game package metadata and manifests
@@ -17,11 +17,12 @@ This service provides user authentication, master-server style server registrati
 
 ## Stack
 
-- Python
+- Python 3.12
 - FastAPI
-- MongoEngine
-- MongoDB
-- bcrypt
+- SQLAlchemy 2.0 (declarative, typed)
+- Alembic (schema migrations)
+- PostgreSQL 18 (driver: `psycopg[binary]` 3.x)
+- passlib + argon2 (password hashing — argon2id only)
 - PyJWT
 - aiofiles
 - optional `zstandard` support for `.tar.zst` archives
@@ -35,13 +36,23 @@ This service provides user authentication, master-server style server registrati
 
 ```text
 authserver/
-├── app.py
+├── app.py                       # All FastAPI routes (auth, server browser, distribution, upload)
 ├── requirements.txt
-├── models/
-│   ├── Inventory.py
-│   ├── Server.py
-│   ├── Skin.py
-│   └── User.py
+├── alembic.ini
+├── authsvc/
+│   ├── db/
+│   │   └── postgres.py          # Engine, sessionmaker, shared DeclarativeBase
+│   ├── models_orm/
+│   │   └── user.py              # SQLAlchemy 2.0 ORM models (one file per table)
+│   ├── repositories/
+│   │   ├── protocols.py         # UserRepository Protocol + UserDTO (Pydantic)
+│   │   └── postgres/
+│   │       └── user_repository.py
+│   ├── dependencies.py          # FastAPI Depends wiring (get_session, get_user_repo)
+│   └── security.py              # argon2id hash / verify / needs_rehash
+├── migrations/
+│   ├── env.py
+│   └── versions/
 ├── game_files/
 │   ├── client/
 │   ├── assets/
@@ -49,6 +60,8 @@ authserver/
 ├── upload_temp/
 └── README.md
 ```
+
+The legacy top-level `models/` directory (MongoEngine `Document` classes for Inventory/Server/Skin/User) has been removed as part of the migration to PostgreSQL. New persistent tables should be added under `authsvc/models_orm/` and registered for Alembic autogenerate in `migrations/env.py`.
 
 ## Main Capabilities
 
@@ -94,11 +107,13 @@ The service reads configuration from environment variables.
 Important values:
 
 ```env
-MONGO_CONN_STR=mongodb://localhost:27017/sof2_master
-JWT_SECRET=replace-with-a-random-secret
+POSTGRES_DSN=postgresql+psycopg://sof2:sof2_local_dev@127.0.0.1:5433/sof2_master
+JWT_SECRET=replace-with-a-random-32-byte-secret
 GAME_FILES_DIR=./game_files
 UPLOAD_TEMP_DIR=./upload_temp
 ```
+
+`POSTGRES_DSN` is consumed both by the running app (`authsvc/db/postgres.py`) and by Alembic (`migrations/env.py` overrides `sqlalchemy.url` from `alembic.ini` when the variable is set). The default DSN baked into the code points at a local development instance and is only intended for local use.
 
 ## Local Development
 
@@ -106,8 +121,21 @@ Create a virtual environment and install dependencies:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate
+source .venv/bin/activate            # on Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+```
+
+Bring up a local PostgreSQL 18 instance that matches `POSTGRES_DSN` (database `sof2_master`, user `sof2`). If you are using the shared `Postgres18` Podman container (see *Database bring-up*), create the user and database once with:
+
+```bash
+podman exec -it Postgres18 psql -U root -c "CREATE USER sof2 WITH PASSWORD 'sof2_local_dev';"
+podman exec -it Postgres18 psql -U root -c "CREATE DATABASE sof2_master OWNER sof2;"
+```
+
+With the database reachable, apply migrations before first run:
+
+```bash
+alembic upgrade head
 ```
 
 Run the API locally:
@@ -119,14 +147,32 @@ fastapi dev app.py
 Or with uvicorn directly:
 
 ```bash
-uvicorn app:app --reload
+uvicorn app:app --reload --port 8001
 ```
 
 Default local URL:
 
 ```text
-http://localhost:8000
+http://localhost:8001
 ```
+
+## Database Migrations (Alembic)
+
+```bash
+# Apply all pending migrations
+alembic upgrade head
+
+# Create a new migration after editing an ORM model in authsvc/models_orm/
+alembic revision --autogenerate -m "describe change"
+
+# Roll back the most recent migration
+alembic downgrade -1
+```
+
+Notes:
+
+- New ORM models must be imported by `migrations/env.py` so they are registered on `Base.metadata` before autogenerate runs.
+- The baseline migration `migrations/versions/11dc33aeb939_initial_users_table.py` creates the `users` table.
 
 ## Game File Layout
 
@@ -171,8 +217,8 @@ Good enough for local integration and active development.
 
 Still not production-grade in its current form:
 
-- hardcoded local defaults
-- weak secret fallback in code
+- hardcoded local defaults (including the development PostgreSQL DSN in `authsvc/db/postgres.py`)
+- weak JWT secret fallback in code
 - limited security hardening
 - mixed dev and production concerns inside one app module
 

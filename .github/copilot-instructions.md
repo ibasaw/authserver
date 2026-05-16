@@ -5,9 +5,11 @@
 Dieses Projekt ist ein **FastAPI Backend** für den Game Launcher (https://github.com/anatoli308/gamelauncher).
 
 **Technologie Stack:**
-- FastAPI (Python 3.9+)
-- MongoDB (Authentifizierung & User Management)
-- Docker & Docker Compose (Deployment)
+- FastAPI (Python 3.12)
+- PostgreSQL 18 + SQLAlchemy 2.0 + Alembic (Authentifizierung & User Management)
+- psycopg 3 (binary driver)
+- passlib + argon2 (Password Hashing — argon2id only)
+- Docker / Podman (Deployment)
 - Nginx (Reverse Proxy für Downloads)
 
 **Hauptverantwortungen:**
@@ -155,26 +157,47 @@ class GameVersion(BaseModel):
     available: bool
 ```
 
-**MongoEngine Models (Database):**
-```python
-from mongoengine import Document, StringField, IntField
+**SQLAlchemy 2.0 ORM Models (Database):**
 
-class User(Document):
-    username = StringField(required=True, unique=True)
-    email = StringField(required=True, unique=True)
-    password_hash = StringField(required=True)
-    selected_skin = StringField(default="mullins_non_combat")
-    
-    meta = {'collection': 'users'}
+ORM-Modelle leben unter `authsvc/models_orm/` und erben von der gemeinsamen `Base` in `authsvc/db/postgres.py`. Neue Tabellen müssen in `migrations/env.py` importiert werden, damit Alembic-Autogenerate sie sieht.
+
+```python
+# authsvc/models_orm/user.py
+import datetime, uuid
+from sqlalchemy import DateTime, String
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from authsvc.db.postgres import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    selected_skin: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="mullins_jungle"
+    )
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
 ```
+
+**Repository-Pattern:** Routes greifen niemals direkt auf ORM-Modelle zu. Statt dessen über das `UserRepository`-Protocol in `authsvc/repositories/protocols.py` und Pydantic-DTOs. Konkrete Implementierung: `authsvc/repositories/postgres/user_repository.py`. Wiring via `Depends(get_user_repo)` aus `authsvc/dependencies.py`.
 
 ### 6. Environment Variables
 
 **Wichtige Vars (in .env oder docker-compose):**
 ```
-JWT_SECRET=your-secret-key-32-bytes
-MONGO_CONN_STR=mongodb://localhost:27017/sof2_master
+JWT_SECRET=your-secret-key-min-32-bytes
+POSTGRES_DSN=postgresql+psycopg://sof2:sof2_local_dev@127.0.0.1:5433/sof2_master
 GAME_FILES_DIR=./game_files
+UPLOAD_TEMP_DIR=./upload_temp
 USE_NGINX_ACCEL=false  # true in production
 ```
 
@@ -268,11 +291,18 @@ pip install -r requirements.txt
 uvicorn app:app --reload
 ```
 
-**Docker:**
+**Datenbank-Migrationen (Alembic):**
+```bash
+alembic upgrade head                                  # alle Migrationen anwenden
+alembic revision --autogenerate -m "describe change"  # neue Migration aus ORM-Diff
+alembic downgrade -1                                  # letzte Migration zurückrollen
+```
+
+**Docker / Podman:**
 ```bash
 docker-compose up
 # oder mit Nginx
-docker-compose up nginx master mongo
+docker-compose up nginx master postgres
 ```
 
 **Production:**
@@ -286,14 +316,18 @@ docker-compose up nginx master mongo
 
 ### Pattern 1: Authenticated Endpoint
 ```python
+from uuid import UUID
+from authsvc.dependencies import get_user_repo
+from authsvc.repositories.protocols import UserRepository
+
 @app.post("/api/some/endpoint")
 def my_endpoint(
     request: MyRequest,
-    user_id: str = Depends(decode_token_get_userid)
+    user_id: str = Depends(decode_token_get_userid),
+    repo: UserRepository = Depends(get_user_repo),
 ):
-    # user_id ist verfügbar
-    user = User.objects(id=user_id).first()
-    if not user:
+    user = repo.get_by_id(UUID(user_id))
+    if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     return JSONResponse(content={"status": "ok"})
 ```
@@ -355,15 +389,15 @@ def endpoint(req: Request):
    - Mod Lists: cached (mit TTL)
 
 4. **Database**
-   - Index für häufige Queries (`User.objects(username=...)`)
-   - Connection Pooling via MongoDB
+   - Indizes auf häufigen Lookups (`username`, `email` sind bereits `unique=True` → automatisch indiziert)
+   - Connection Pooling via SQLAlchemy `create_engine(pool_size=..., max_overflow=..., pool_pre_ping=True)` — siehe `authsvc/db/postgres.py`
 
 ---
 
 ## Security Best Practices
 
-1. **JWT Secret:** Min. 32 Bytes, zufällig generiert
-2. **Password Hashing:** bcrypt mit 12 rounds minimum
+1. **JWT Secret:** Min. 32 Bytes, zufällig generiert (PyJWT loggt `InsecureKeyLengthWarning` bei <32 Bytes)
+2. **Password Hashing:** argon2id über passlib (siehe `authsvc/security.py`). Parameter sind explizit gepinnt nach OWASP 2023: `memory_cost=65536` (64 MiB), `time_cost=3`, `parallelism=1`. Plaintext-Cap: `MAX_PASSWORD_BYTES = 1024` (DoS-Schutz). Kein bcrypt-Fallback — wurde mit der Mongo-Migration entfernt.
 3. **CORS:** Nur trusted Origins (`http://localhost:1420`, `tauri://localhost`)
 4. **Input Validation:** Pydantic Models für alle Inputs
 5. **Rate Limiting:** TODO - implementieren für Production
@@ -386,7 +420,8 @@ def endpoint(req: Request):
 - [ ] Error Handling
 - [ ] Unit Tests in `test_download.py` oder ähnlich
 - [ ] Documentation in diesem File
-- [ ] MongoEngine Model (falls Datenbank nötig)
+- [ ] SQLAlchemy-ORM-Modell in `authsvc/models_orm/` + Alembic-Migration (falls Datenbank nötig)
+- [ ] Repository-Implementation in `authsvc/repositories/postgres/` falls neue Persistenz-Operationen
 - [ ] Docker-Image testet Feature
 
 ---
