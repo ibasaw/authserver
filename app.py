@@ -123,13 +123,13 @@ class LoginUserRequest(BaseModel):
     # which accounts predate a policy change and produce a 422 where the
     # natural answer is 401.
     #
-    # Email is intentionally not required (and unused). The lookup is by
-    # username; making email mandatory just forces the client's login form
-    # to ask for a value it cannot meaningfully validate against the row.
-    # Accepted-but-ignored if the client happens to send it.
+    # Email is not part of the login schema (lookup is by username). The
+    # launcher's JsonUtility serializes its login struct with an empty
+    # "email": "" field; Pydantic's default extras policy is "ignore", so
+    # the empty field is silently dropped rather than failing EmailStr
+    # validation with a 422.
     username: str = Field(min_length=1, max_length=50)
     password: str = Field(min_length=1, max_length=1024)
-    email: EmailStr | None = None
 
 
 class LoginUserResponse(BaseModel):
